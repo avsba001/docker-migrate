@@ -62,6 +62,11 @@ $d scan --json | jq --argjson names '["app"]' -f plan.jq > blocked
 if $d backup blocked fail.tar.zst <<<YES; then exit 1; fi
 ! grep '^stop' log || exit 1
 cp original raw
+jq '.[1].Mounts += [{Type:"bind",Source:"/opt/extra",Destination:"/aaa",RW:false}]' original >raw
+$d scan --json >scan1
+jq '.[1].Mounts |= reverse' raw >swap; mv swap raw
+$d scan --json >scan2; cmp scan1 scan2
+cp original raw
 $d backup choice "$t/archive.tar.zst" <<<YES
 grep -x 'stop -t 120 app' log
 [[ $(tar --zstd -xOf archive.tar.zst paths | wc -l) == 1 ]]

@@ -14,5 +14,5 @@ map(
  deps:(($l["com.docker.compose.depends_on"]//""|split(",")|map(split(":")[0]))+
  [(.HostConfig.Links[]?|split(":")[0]|ltrimstr("/"))]),
  files:([$files|split(",")[]|select(length>0)] + (if $w!="" then [$w+"/.env"] else [] end)),
- mounts:[.Mounts[]? | {type:.Type,path:.Source,volume:.Name,to:.Destination,rw:.RW}],
+ mounts:([.Mounts[]? | {type:.Type,path:.Source,volume:.Name,to:.Destination,rw:.RW}] | sort_by(.to,.path)),
  layerBytes:.SizeRw}) | sort_by(.name)
