@@ -35,7 +35,7 @@ case "$1" in
  diff) :;;
  image) [[ $2 == inspect ]] || exit 1; echo '[{"Id":"sha256:abc","RepoDigests":[]}]';;
  info) echo /var/lib/docker;;
- version) echo 28;;
+ version) if [[ $* == *APIVersion* ]]; then echo "${MOCK_API:-1.48}"; else echo "${MOCK_ENGINE:-27.5.1 amd64}"; fi;;
  volume|network|update) :;;
  start) cp "$t/original" "$t/raw";;
  *) exit 1;;
@@ -76,7 +76,10 @@ if $d backup choice archive.tar.zst <<<YES; then exit 1; fi
 touch target
 if $d restore archive.tar.zst <<<YES; then exit 1; fi
 mv 'data x' old
-$d restore archive.tar.zst <<<YES
+if MOCK_ENGINE="28.3.3 arm64" $d restore archive.tar.zst <<<YES; then exit 1; fi
+if MOCK_API=1.40 $d restore archive.tar.zst <<<YES; then exit 1; fi
+[[ ! -e 'data x' ]]
+MOCK_ENGINE="28.3.3 amd64" $d restore archive.tar.zst <<<YES
 diff -r old 'data x'
 [[ 'data x/link' -ef 'data x/check' && -L 'data x/symlink' ]]
 grep -x 'start app' log

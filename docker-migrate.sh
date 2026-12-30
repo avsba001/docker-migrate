@@ -324,8 +324,27 @@ post(){
 restore(){
  cd "$1"
  [[ $(cat root) == "$(docker info --format '{{.DockerRootDir}}')" ]] || die "Docker 根目录不同"
- [[ $(cat engine) == "$(docker version --format '{{.Server.Version}} {{.Server.Arch}}')" ]] || die "需相同 Docker 版本及架构"
+ local source_version source_arch target_version target_arch extra
+ read -r source_version source_arch extra < engine
+ [[ -n $source_arch && -z $extra ]] || die "备份中缺少有效 Docker 架构信息"
+ read -r target_version target_arch <<< "$(docker version --format '{{.Server.Version}} {{.Server.Arch}}')"
+ [[ $source_arch == "$target_arch" ]] || die "CPU 架构不同 $source_arch → $target_arch"
  api=$(docker version --format '{{.Server.APIVersion}}')
+ [[ $api =~ ^1\.([0-9]+)$ ]] || die "无法识别目标 Docker API $api"
+ local minor=$((10#${BASH_REMATCH[1]}))
+ ((minor>=41)) || die "目标 Docker API 低于工具兼容下限 1.41"
+ echo "Docker Engine $source_version → $target_version ($target_arch, API $api)"
+ if [[ $source_version != "$target_version" ]]; then
+  echo "警告：Docker 版本不同。目标可能不支持源配置，请先隔离试恢复并验证业务。" >&2
+ fi
+ if ((minor<48)); then
+  jq -e 'all(.[]; .EnableIPv4!=false)' networks.json >/dev/null || die "旧 API 无法还原禁用 IPv4 的网络"
+  jq -e 'all(.[].NetworkSettings.Networks[]?; (.GwPriority//0)==0)' containers >/dev/null || die "旧 API 无法还原网关优先级"
+ fi
+ if ((minor<45)); then
+  jq -e 'all(.[].HostConfig.Mounts[]?; (.VolumeOptions.Subpath//"")=="")' containers >/dev/null || die "旧 API 无法还原卷子路径"
+  jq -e 'all(.[]; (.NetworkSettings.Networks|length)<=1)' containers >/dev/null || die "旧 API 不支持创建时配置多个网络"
+ fi
  docker ps -a --format '{{.Names}}' > "$tmp/existing"
  docker volume ls -q > "$tmp/vols"
  docker network ls --format '{{.Name}}' > "$tmp/nets"

@@ -41,3 +41,20 @@ jobs:
         env:
           EXPECTED: ${{ needs.source.outputs.digest }}
         run: bash tests/ci.sh target
+  debian:
+    name: Debian ${{ matrix.source }} to ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - source: 12
+            target: 13
+          - source: 13
+            target: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: bash tests/debian-vm.sh ${{ matrix.source }} ${{ matrix.target }}

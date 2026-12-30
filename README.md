@@ -1,8 +1,10 @@
 # docker-migrate 0.2.0 预览版
 
-用于 Debian 13 同架构、同 Docker Engine 版本和数据根目录的原机重装。适用于本地 rootful Docker。两端只需同一版本的 docker-migrate.sh，所有 jq 规则均已内嵌。仍需安装 jq 命令。在两台机器上以 root 运行。仅需手动转移一个 .tar.zst 备份文件。
+用于 Debian 12 与 13 同架构、同 Docker 数据根目录的双向迁移及原机重装。适用于本地 rootful Docker。两端只需同一版本的 docker-migrate.sh，所有 jq 规则均已内嵌。仍需安装 jq 命令。在两台机器上以 root 运行。仅需手动转移一个 .tar.zst 备份文件。
 
 **备份不包含 Docker 镜像**。仅记录原镜像 ID、引用与仓库摘要。恢复时先检查本机镜像，缺失时按摘要拉取并验证 ID，绝不回退到浮动标签。私有仓库请先登录。没有仓库摘要的本地构建镜像须提前在 B 准备相同 ID 的镜像。重装前先在 B 核实全部镜像可获取。
+
+Docker Engine 版本不同时提示风险，按目标 API 恢复。工具要求目标 API 至少 1.41，旧 API 对多网络、卷子路径、网关优先级和禁用 IPv4 等不兼容配置会提前拦截。版本检查不能确认所有驱动及功能兼容。请先试恢复，不要仅因版本差异降级生产 Docker。旧版单文件包的 engine 记录可直接读取。
 
 ## A 服务器打包
 
@@ -59,7 +61,7 @@ bash docker-migrate.sh restore site.tar.zst
 
 ## 测试
 
-运行 bash tests/mock.sh 进行模拟回归。推送或手动触发 migration.yml 后，两台独立 Ubuntu Runner 使用真实 Docker。源端测试重启、再次打包和保持停止，Actions Artifact 只传递最后一个测试包。目标端验证包内没有镜像归档、在没有原镜像的环境按摘要拉取，核对独立摘要、拒绝截断包，再恢复并验证卷、绑定目录和可写层。测试不覆盖生产数据库或 Debian 13 实机。
+运行 bash tests/mock.sh 进行模拟回归。推送或手动触发 migration.yml 后，两台独立 Ubuntu Runner 使用真实 Docker。源端测试重启、再次打包和保持停止，Actions Artifact 只传递最后一个测试包。目标端验证包内没有镜像归档、在没有原镜像的环境按摘要拉取，核对独立摘要、拒绝截断包，再恢复并验证卷、绑定目录和可写层。另设两组 QEMU/KVM 测试，分别在独立 Debian 12（Docker 27.5.1）和 Debian 13（Docker 28.3.3）虚拟机间正向及反向迁移。每组验证 PostgreSQL 16 查询、镜像 ID 和持久化文件。测试不覆盖生产环境的全部配置。
 
 ### PostgreSQL 运行目录
 
