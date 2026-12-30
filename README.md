@@ -1,12 +1,13 @@
 # docker-migrate 0.2.0 预览版
 
-用于 Debian 13 同架构、同 Docker Engine 版本和数据根目录的原机重装。适用于本地 rootful Docker。准备同一版本的项目代码，保留脚本旁的 jq 文件。在两台机器上以 root 运行。仅需手动转移一个 .tar.zst 备份文件。
+用于 Debian 13 同架构、同 Docker Engine 版本和数据根目录的原机重装。适用于本地 rootful Docker。两端只需同一版本的 docker-migrate.sh，所有 jq 规则均已内嵌。仍需安装 jq 命令。在两台机器上以 root 运行。仅需手动转移一个 .tar.zst 备份文件。
 
 **备份不包含 Docker 镜像**。仅记录原镜像 ID、引用与仓库摘要。恢复时先检查本机镜像，缺失时按摘要拉取并验证 ID，绝不回退到浮动标签。私有仓库请先登录。没有仓库摘要的本地构建镜像须提前在 B 准备相同 ID 的镜像。重装前先在 B 核实全部镜像可获取。
 
 ## A 服务器打包
 
 ```bash
+curl -fL https://raw.githubusercontent.com/avsba001/docker-migrate/main/docker-migrate.sh -o docker-migrate.sh
 bash docker-migrate.sh deps
 bash docker-migrate.sh backup
 ```
@@ -24,7 +25,7 @@ bash docker-migrate.sh backup /root/plan.json /root/site.tar.zst
 1Panel 标记根据名称、项目路径、挂载和标签推断，可能误判。Compose 默认选中，疑似 1Panel 优先不选。Docker 不记录可靠的创建工具来源，显式标签 docker-migrate.source=cli 默认选中，其他未知来源默认不选。请核对整个清单。无终端时，可用用户确认的精确名称生成计划。
 
 ```bash
-./docker-migrate.sh scan --json | jq --argjson names '["app","db"]' -f plan.jq > /root/plan.json
+bash docker-migrate.sh plan app db > /root/plan.json
 jq . /root/plan.json
 ```
 

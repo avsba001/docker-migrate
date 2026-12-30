@@ -5,7 +5,7 @@ home=$PWD
 export t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 export PATH=$t:$PATH
-cp *.jq docker-migrate.sh "$t"
+cp docker-migrate.sh "$t"
 cd "$t"
 # Isolate lock and privilege check in the temporary copy only.
 sed -i 's@/run/docker-migrate.lock@$t/lock@;s/((EUID==0))/true/;s/--same-owner/--no-same-owner/;s/--acls //' docker-migrate.sh
@@ -49,6 +49,7 @@ MOCK
 chmod +x docker curl
 d=./docker-migrate.sh
 $d scan --json | jq -e '[.[]|select(.default)|.name]==["app","worker"]'
+printf 'q' | script -qec 'bash docker-migrate.sh backup' /dev/null >/dev/null
 printf '\rYES\n' | script -qec './docker-migrate.sh select choice' /dev/null >/dev/null
 printf 'a\rYES\n' | script -qec './docker-migrate.sh select all' /dev/null >/dev/null
 jq -e '(.selected|length)==4' all
@@ -58,7 +59,7 @@ printf 'ad\rYES\n' | script -qec './docker-migrate.sh select reset' /dev/null >/
 cmp choice reset
 jq -e '(.selected|length)==2 and (.shared|length)==2' choice
 jq '.[0].Mounts[0].RW=true' original >raw
-$d scan --json | jq --argjson names '["app"]' -f plan.jq > blocked
+$d plan app > blocked
 if $d backup blocked fail.tar.zst <<<YES; then exit 1; fi
 ! grep '^stop' log || exit 1
 cp original raw
@@ -83,7 +84,7 @@ if grep -E '^(start|stop|update|commit).*1Panel|^start worker' log; then exit 1;
 truncate -s 32 archive.tar.zst
 if $d verify archive.tar.zst; then exit 1; fi
 echo '{"Config":{},"Mounts":[{"Type":"volume","Destination":"/x","Name":"vol","RW":true}],"HostConfig":{"Binds":null}}' |
- jq -f create.jq --arg image id | jq -e '.HostConfig.Binds==["vol:/x:rw,nocopy"]'
-echo '{"selected":[{"id":"a","state":"running","name":"a","deps":["b"]},{"id":"b","name":"b","state":"running","deps":[]}]}' | jq -rf order.jq > order
+ jq -f "$home/create.jq" --arg image id | jq -e '.HostConfig.Binds==["vol:/x:rw,nocopy"]'
+echo '{"selected":[{"id":"a","state":"running","name":"a","deps":["b"]},{"id":"b","name":"b","state":"running","deps":[]}]}' | jq -rf "$home/order.jq" > order
 diff <(printf 'b\na\n') order
 echo PASS

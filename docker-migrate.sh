@@ -1,9 +1,70 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 umask 077
-base=$(cd "$(dirname "$0")" && pwd)
+readonly scan_filter='map(
+ . as $c | (.Config.Labels // {}) as $l |
+ ($l["com.docker.compose.project"] // "") as $p |
+ ($l["com.docker.compose.project.working_dir"] // "") as $w |
+ ($l["com.docker.compose.project.config_files"] // "") as $files |
+ (if ([.Name[1:],$p,$w,$files,($l|keys[]),(.Mounts[]?.Source)] |
+ any(. // "" | test("(^|/|\\.)1panel([./_-]|$)";"i"))) then "1Panel?"
+ elif $p!="" then "Compose"
+ elif (.Config.Labels["docker-migrate.source"]=="cli") then "CLI"
+ else "Unknown" end) as $src |
+ {id:.Id,name:.Name[1:],source:$src,project:$p,service:$l["com.docker.compose.service"],
+ default:($src=="Compose" or $src=="CLI"),state:.State.Status,image:.Config.Image,
+ networks:((.NetworkSettings.Networks//{})|keys),
+ deps:(($l["com.docker.compose.depends_on"]//""|split(",")|map(split(":")[0]))+
+ [(.HostConfig.Links[]?|split(":")[0]|ltrimstr("/"))]),
+ files:([$files|split(",")[]|select(length>0)] + (if $w!="" then [$w+"/.env"] else [] end)),
+ mounts:([.Mounts[]? | {type:.Type,path:.Source,volume:.Name,to:.Destination,rw:.RW}] | sort_by(.to,.path)),
+ layerBytes:.SizeRw}) | sort_by(.name)
+'
+readonly plan_filter='def overlaps($a;$b): $a==$b or ($a|startswith($b+"/")) or ($b|startswith($a+"/")) or $a=="/" or $b=="/";
+. as $all |
+map(select(.name as $n|$names|index($n))) as $yes |
+($all-$yes) as $no |
+{selected:$yes,
+ dependencies: [ $yes[] as $c | $c.deps[] as $d |
+ select(any($yes[]; .name==$d or (.project==$c.project and .service==$d))|not) |
+ {container:$c.name,requires:$d,candidates:[$no[]|select(.name==$d or (.project==$c.project and .service==$d))|.name]} ],
+ sharedNetworks:([$yes[].networks[]] | unique - (unique - [$no[].networks[]])),
+ shared:[$yes[] as $c | $c.mounts[] as $m | $no[] as $u | $u.mounts[] |
+ select(.path!=null and $m.path!=null and overlaps(.path;$m.path)) |
+ {selected:$c.name,other:$u.name,path:.path,writer:(.rw and ($u.state!="exited" and $u.state!="created"))}]}
+'
+readonly order_filter='def order:
+ if length==0 then empty
+ else . as $pending | [.[] | . as $c | select(
+  all($c.deps[]; . as $d | all($pending[]; .name!=$d and (.project!=$c.project or .service!=$d)))
+ )] as $ready |
+ if ($ready|length)==0 then error("circular dependency")
+ else ($ready[].id, (($pending-$ready)|order)) end end;
+.selected|map(select(.state=="running"))|order
+'
+readonly create_filter='# Build a Docker Engine create request. Pin even anonymous volumes by name.
+. as $c |
+.Config + {Image:$image, HostConfig:(.HostConfig |
+ del(.ConsoleSize,.ContainerIDFile) |
+ .RestartPolicy={Name:"no",MaximumRetryCount:0} |
+ .NetworkMode=(if .NetworkMode=="default" then "bridge" else .NetworkMode end) |
+ .Mounts=((.Mounts//[])|map(. as $mount | if .Type=="volume" then
+ .Source=([$c.Mounts[]|select(.Destination==$mount.Target)|.Name][0]) |
+ .VolumeOptions.NoCopy=true else . end)) |
+ .Binds=((.Binds//[])|map(. as $b | split(":") as $v |
+ if ($v|length)==1 or (($v|length)==2 and ($v[1]|startswith("/")|not)) then
+ ([$c.Mounts[]|select(.Destination==$v[0])|.Name][0])+":"+$b else . end)) |
+ . as $host |
+ .Binds += [$c.Mounts[] | select(.Type=="volume") | . as $m |
+ select(any($host.Binds[];split(":")[1]==$m.Destination)|not) |
+ select(any($host.Mounts[];.Target==$m.Destination)|not) |
+ .Name+":"+.Destination+":"+(if .RW then "rw" else "ro" end)+",nocopy"]),
+ NetworkingConfig:{EndpointsConfig:((.NetworkSettings.Networks//{})|with_entries(
+ .value |= ({Aliases,IPAMConfig,DriverOpts,GwPriority}|with_entries(select(.value!=null)))))}}
+'
+
 die(){ echo "错误 $*" >&2; exit 1; }
-usage(){ echo "docker-migrate.sh scan [--json] | select PLAN | backup [PLAN [OUT.tar.zst]] | preview [FILE] | verify [FILE] | restore [FILE] | deps"; }
+usage(){ echo "docker-migrate.sh scan [--json] | select PLAN | plan NAME... | backup [PLAN [OUT.tar.zst]] | preview [FILE] | verify [FILE] | restore [FILE] | deps"; }
 cmd=${1:-help}
 case $cmd in
  help|-h|--help) usage; exit;;
@@ -35,13 +96,13 @@ scan(){
  docker ps -aq --no-trunc > "$tmp/ids"
  : > "$tmp/raw"
  while read -r id; do docker container inspect --size "$id" | jq -ce '.[0]' >> "$tmp/raw"; done < "$tmp/ids"
- jq -s -f "$base/scan.jq" "$tmp/raw" > "$tmp/list"
+ jq -s "$scan_filter" "$tmp/raw" > "$tmp/list"
 }
 show(){
  jq -r '.[]|[.name,.source,.state,.project,(.layerBytes//0|tostring),.image]|@tsv' "$tmp/list"
 }
 makeplan(){
- jq --argjson names "$1" -f "$base/plan.jq" "$tmp/list" > "$tmp/plan"
+ jq --argjson names "$1" "$plan_filter" "$tmp/list" > "$tmp/plan"
 }
 pick(){
  [[ -t 0 && -t 1 ]] || die "请使用交互终端"
@@ -164,7 +225,7 @@ backup(){
  mkdir -m700 -- "$dir"
  cp "$tmp"/{plan,paths,volumes.json,networks.json,root,engine,containers,references} "$dir/"
  cd "$dir"
- jq -rf "$base/order.jq" plan > "$tmp/order"
+ jq -r "$order_filter" plan > "$tmp/order"
  tac "$tmp/order" > running
  if [[ -s running ]]; then
   mapfile -t ids < running
@@ -283,7 +344,7 @@ restore(){
  while read -r id image digest; do
   jq --arg id "$id" '.[]|select(.Id==$id)' containers > "$tmp/one"
   name=$(jq -r '.Name[1:]' "$tmp/one")
-  jq -f "$base/create.jq" --arg image "$image" "$tmp/one" | post "containers/create?name=$name" | jq -e '.Id'
+  jq --arg image "$image" "$create_filter" "$tmp/one" | post "containers/create?name=$name" | jq -e '.Id'
   docker container inspect "$name" | jq -e --slurpfile old "$tmp/one" '
    def mounts: [.Mounts[]?|{Type,Name,Source,Destination,RW}]|sort_by(.Destination);
    (.[0]|mounts)==($old[0]|mounts) and (.[0].NetworkSettings.Networks|keys)==($old[0].NetworkSettings.Networks|keys)' >/dev/null || die "挂载或网络不一致 $name"
@@ -335,6 +396,14 @@ unpack(){
 }
 case $cmd in
  scan) scan; if [[ ${2:-} == --json ]]; then cat "$tmp/list"; else show; fi;;
+ plan)
+  shift
+  (( $# )) || die "请指定容器名称"
+  scan
+  names=$(jq -cn --args '$ARGS.positional|unique' "$@")
+  makeplan "$names"
+  jq -e --argjson names "$names" '([.selected[].name]|sort)==$names' "$tmp/plan" >/dev/null || die "存在未找到的容器"
+  cat "$tmp/plan";;
  select) scan; pick "${2:?PLAN}";;
  backup|restore)
   ((EUID==0)) || die "请用 root 执行"

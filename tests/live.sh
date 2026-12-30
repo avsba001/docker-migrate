@@ -5,6 +5,9 @@ cd "$(dirname "$0")/.."
 unset DOCKER_CONTEXT
 export DOCKER_HOST=unix:///var/run/docker.sock
 [[ ${DISPOSABLE_HOST:-} == YES && $EUID == 0 ]] || exit 2
+isolated=$(mktemp -d)
+install -m 700 docker-migrate.sh "$isolated/docker-migrate.sh"
+cd "$isolated"
 d=./docker-migrate.sh
 case ${1:-} in
  source)
@@ -15,7 +18,8 @@ case ${1:-} in
     -v dm-test-vol:/vol -v /opt/dm-test-bind:/external busybox:1.37 \
     sh -c 'trap "exit 0" TERM; while true; do sleep 1; done'
   docker exec dm-example sh -c 'echo vol >/vol/check; echo layer >/check; echo modified >/etc/passwd.test'
-  $d scan --json | tee /root/dm-scan.json | jq --argjson names '["dm-example"]' -f plan.jq >/root/dm-test-plan.json
+  $d scan --json >/root/dm-scan.json
+  $d plan dm-example >/root/dm-test-plan.json
   jq -e 'any(.[];.name=="1Panel-dm-ignore" and .default==false) and any(.[];.name=="dm-example" and .default)' /root/dm-scan.json
   jq -e '[.selected[].name]==["dm-example"]' /root/dm-test-plan.json
   $d backup /root/dm-test-plan.json /root/test.tar.zst <<<$'YES\n1'
