@@ -5,7 +5,7 @@ sudo apt-get update -qq
 sudo apt-get install -y openssh-server rsync jq
 docker version
 chmod +x docker-migrate.sh
-work=$(mktemp -d)
+work=$(mktemp -d "$HOME/dm-ci.XXXXXXXX")
 trap 'if [[ -f $work/pid ]]; then sudo kill "$(cat "$work/pid")" || :; fi; rm -rf "$work"' EXIT
 ssh-keygen -q -t ed25519 -N '' -f "$work/client"
 ssh-keygen -q -t ed25519 -N '' -f "$work/server"

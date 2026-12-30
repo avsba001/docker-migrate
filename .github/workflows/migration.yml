@@ -9,14 +9,14 @@ jobs:
     outputs:
       digest: ${{ steps.backup.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - run: bash tests/mock.sh
       - name: Cold backup and SSH push
         id: backup
         run: bash tests/ci.sh source
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: test-relay
           path: relay.tar
@@ -28,10 +28,10 @@ jobs:
     needs: source
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: test-relay
       - name: SSH pull and clean Docker restore
