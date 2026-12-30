@@ -1,0 +1,40 @@
+name: Docker migration and SSH
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      digest: ${{ steps.backup.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash tests/mock.sh
+      - name: Cold backup and SSH push
+        id: backup
+        run: bash tests/ci.sh source
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-relay
+          path: relay.tar
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+  target:
+    runs-on: ubuntu-24.04
+    needs: source
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: test-relay
+      - name: SSH pull and clean Docker restore
+        env:
+          EXPECTED: ${{ needs.source.outputs.digest }}
+        run: bash tests/ci.sh target

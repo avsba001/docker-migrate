@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+base=$(cd "$(dirname "$0")" && pwd)
+die(){ echo "错误 $*" >&2; exit 1; }
+usage(){ echo "docker-migrate.sh scan [--json] | select PLAN | backup PLAN DIR | verify DIR | restore DIR | push DIR user@host:/path [port] | pull DIR user@host:/path [port] | deps"; }
+cmd=${1:-help}
+case $cmd in
+ help|-h|--help) usage; exit;;
+ deps) apt-get update; exec apt-get install -y jq curl rsync openssh-client tar coreutils util-linux;;
+esac
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+unset DOCKER_CONTEXT DOCKER_API_VERSION
+export DOCKER_HOST=unix:///var/run/docker.sock
+strict_tar(){
+ local rc=0
+ tar "$@" 2>"$tmp/tar.log" || rc=$?
+ if [[ -s $tmp/tar.log ]]; then cat "$tmp/tar.log" >&2; die "归档警告，需要检查"; fi
+ ((rc==0)) || die "归档失败"
+}
+scan(){
+ docker ps -aq --no-trunc > "$tmp/ids"
+ : > "$tmp/raw"
+ while read -r id; do docker container inspect --size "$id" | jq -ce '.[0]' >> "$tmp/raw"; done < "$tmp/ids"
+ jq -s -f "$base/scan.jq" "$tmp/raw" > "$tmp/list"
+}
+show(){
+ jq -r '.[]|[.name,.source,.state,.project,(.layerBytes//0|tostring),.image]|@tsv' "$tmp/list"
+}
+makeplan(){
+ jq --argjson names "$1" -f "$base/plan.jq" "$tmp/list" > "$tmp/plan"
+}
+pick(){
+ [[ -t 0 && -t 1 ]] || die "请使用交互终端"
+ mapfile -t rows < <(show)
+ n=${#rows[@]}; ((n)) || die "没有容器"
+ mapfile -t defaults < <(jq -r '.[]|if .default then 1 else 0 end' "$tmp/list")
+ flags=("${defaults[@]}"); i=0
+ while :; do
+  printf '\033[H\033[2J↑↓ 移动  Space 选择  P 项目  I 挂载  A 全选  N 清空  D 默认  Enter 审阅  Q 退出\n    名称 来源 状态 项目 可写层字节 镜像\n'
+  h=$(tput lines 2>/dev/null || echo 24); h=$((h>6?h-4:2)); start=$((i/h*h))
+  for ((j=start;j<n && j<start+h;j++)); do
+   mark=' '; box=' '; if ((j==i)); then mark='>'; fi
+   if ((flags[j])); then box=x; fi
+   printf '%s[%s] %s\n' "$mark" "$box" "${rows[j]}"
+  done
+  read -rsn1 k
+  if [[ $k == $'\e' ]]; then read -rsn2 -t 1 k || continue; fi
+  case "$k" in
+   '[A'|k) i=$(((i+n-1)%n));;
+   '[B'|j) i=$(((i+1)%n));;
+   ' ') flags[i]=$((1-flags[i]));;
+   a|A|N|n) for ((j=0;j<n;j++)); do [[ ${k,,} == a ]] && flags[j]=1 || flags[j]=0; done;;
+   d|D) flags=("${defaults[@]}");;
+   p|P) v=$((1-flags[i]))
+    while read -r j; do flags[j]=$v; done < <(jq -r --argjson i "$i" '.[$i].project as $p|to_entries[]|select($p!="" and .value.project==$p)|.key' "$tmp/list");;
+   i|I) jq ".[$i]" "$tmp/list"; read -rp "回车继续" _;;
+   q|Q) exit;;
+   '') names=$(printf '%s\n' "${flags[@]}" | jq -Rs --slurpfile l "$tmp/list" 'split("\n")|to_entries|map(select(.value=="1")|$l[0][.key].name)')
+    [[ $names != '[]' ]] || continue
+    makeplan "$names"; jq . "$tmp/plan"
+    read -rp "输入 + 追加已识别依赖，YES 保存当前选择，其他返回 " ans
+    if [[ $ans == + ]]; then
+     while read -r j; do flags[j]=1; done < <(jq -r --slurpfile p "$tmp/plan" '[$p[0].dependencies[].candidates[]] as $d|to_entries[]|select(.value.name as $n|$d|index($n))|.key' "$tmp/list")
+    elif [[ $ans == YES ]]; then
+     (set -C; cat "$tmp/plan" > "$1"); return
+    fi;;
+  esac
+ done
+}
+attrs=(--numeric-owner --acls --xattrs '--xattrs-include=*' --selinux)
+confirm(){
+ read -rp "$1 输入 YES 确认 " a
+ [[ $a == YES ]] || die "操作取消"
+}
+checkplan(){
+ scan
+ makeplan "$(jq -ce '[.selected[].name]|select(length>0)' "$1")"
+ # Writable layer size changes during normal use.
+ diff -u <(jq -S 'del(.selected[].layerBytes)' "$1") <(jq -S 'del(.selected[].layerBytes)' "$tmp/plan") || die "环境变化，重新选择"
+ jq -e 'all(.shared[];.writer!=true)' "$tmp/plan" >/dev/null || die "未选容器可能写入共享路径"
+ jq -s --slurpfile p "$tmp/plan" '[.[]|select(.Id as $id|any($p[0].selected[];.id==$id))]' "$tmp/raw" > "$tmp/containers"
+ jq -e 'all(.[];
+ (.State.Status|IN("running","exited","created")) and
+ (.HostConfig.AutoRemove!=true) and
+ ((.HostConfig.VolumesFrom//[]|length)==0) and
+ ((.HostConfig.Links//[]|length)==0) and
+ ([.HostConfig.NetworkMode,.HostConfig.IpcMode,.HostConfig.PidMode]|all(.//""|startswith("container:")|not)) and
+ (.Config.Labels["com.docker.swarm.service.id"]==null) and
+ all(.Mounts[]?;(.Type=="bind" or .Type=="volume") and (.Source|test("[[:cntrl:]]")|not)))' "$tmp/containers" >/dev/null || die "不支持自动删除、Swarm、共享命名空间、特殊挂载或异常状态"
+}
+safe_path(){
+ [[ $1 == /* && $1 != *$'\n'* && $1 != *$'\t'* && $(realpath -m -- "$1") == "$1" ]] || die "路径含链接或不规范 $1"
+ case "$1" in /|/etc|/home|/root|/usr|/var|/var/lib|/opt|/tmp|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/run|/run/*|/var/run/*) die "拒绝系统目录或运行时挂载 $1";; esac
+}
+backup(){
+ checkplan "$1"
+ dir=$(realpath -m "$2")
+ [[ ! -e $dir ]] || die "请指定新目录"
+ jq '.selected|map({name,state,mounts,files})' "$tmp/plan"
+ jq '{dependencies,shared,sharedNetworks}' "$tmp/plan"
+ : > "$tmp/paths"
+ jq -r '.selected[].mounts[]|select(.type=="bind")|.path' "$tmp/plan" > "$tmp/binds"
+ jq -e 'all(.selected[].files[];test("[[:cntrl:]]")|not)' "$tmp/plan" >/dev/null
+ jq -r '.selected[].files[]' "$tmp/plan" | while read -r f; do
+  if [[ -f $f ]]; then echo "$f" >> "$tmp/binds"; else echo "未找到关联文件 $f" >&2; fi
+ done
+ jq -r '[.selected[].mounts[]|select(.type=="volume")|.volume]|unique[]' "$tmp/plan" > "$tmp/vols"
+ : > "$tmp/volmeta"
+ while read -r v; do
+  docker volume inspect "$v" | jq -ce '.[0]|select(.Driver=="local" and (.Options//{}|length)==0)' >> "$tmp/volmeta" || die "需要单独处理卷 $v"
+ done < "$tmp/vols"
+ jq -s . "$tmp/volmeta" > "$tmp/volumes.json"
+ jq -r '.[].Mountpoint' "$tmp/volumes.json" >> "$tmp/binds"
+ LC_ALL=C sort -u "$tmp/binds" > "$tmp/sorted"
+ while IFS= read -r p; do
+  safe_path "$p"
+  [[ -f $p || -d $p ]] || die "来源不存在或不是普通文件/目录 $p"
+  [[ $dir/ != "$p/"* && $tmp/ != "$p/"* ]] || die "备份或工作目录与数据重叠"
+  while IFS= read -r prev; do [[ $p/ != "$prev/"* ]] || continue 2; done < "$tmp/paths"
+  printf '%s\n' "$p" >> "$tmp/paths"
+ done < "$tmp/sorted"
+ : > "$tmp/net"
+ while read -r net; do
+  docker network inspect "$net" | jq -ce '.[0]|select(.Driver=="bridge" and .Scope=="local")|del(.Containers,.Peers)' >> "$tmp/net" || die "不支持的网络 $net"
+ done < <(jq -r '[.selected[].networks[]]|unique[]|select(IN("bridge","host","none")|not)' "$tmp/plan")
+ jq -s . "$tmp/net" > "$tmp/networks.json"
+ # Refuse bind mounts that include Docker internals, even through a parent.
+ rootdir=$(docker info --format '{{.DockerRootDir}}')
+ while IFS= read -r p; do
+  [[ $rootdir/ != "$p/"* && /var/lib/containerd/ != "$p/"* ]] || die "不能打包整个 Docker 存储"
+ done < "$tmp/paths"
+ echo "去重后挂载与编排文件大小（字节，不含镜像）"
+ du -sb --files0-from=<(tr '\n' '\0' < "$tmp/paths") -c
+ docker info --format '{{.DockerRootDir}}' > "$tmp/root"
+ docker version --format '{{.Server.Version}} {{.Server.Arch}}' > "$tmp/engine"
+ confirm "请确认外部写入已暂停、依赖和路径已审阅。将停止所选业务并保持停机。"
+ checkplan "$1"
+ mkdir -m700 -- "$dir"
+ cp "$tmp"/{plan,paths,volumes.json,networks.json,root,engine,containers} "$dir/"
+ cd "$dir"
+ jq -rf "$base/order.jq" plan > "$tmp/order"
+ tac "$tmp/order" > running
+ if [[ -s running ]]; then
+  mapfile -t ids < running
+  for id in "${ids[@]}"; do docker stop -t 120 "$id"; done
+  docker container inspect "${ids[@]}" | jq -e 'all(.[];.State.Status=="exited" and .State.OOMKilled!=true and (.State.ExitCode|IN(0,143)))' >/dev/null || die "容器退出异常，禁止重装"
+ fi
+ : > snapshots
+ while read -r id; do
+  [[ $(docker container inspect -f '{{.State.Running}}' "$id") == false ]] || die "容器仍在运行"
+  image=$(docker commit "$id")
+  [[ $image =~ ^sha256:[0-9a-f]{64}$ ]] || die "快照失败"
+  echo "$id $image" >> snapshots
+ done < <(jq -r '.selected[].id' plan)
+ mapfile -t images < <(cut -d' ' -f2 snapshots)
+ docker image save -o images.tar "${images[@]}"
+ sed 's,^/,,' paths | tr '\n' '\0' > "$tmp/rel"
+ strict_tar "${attrs[@]}" --sparse -cpf data.tar -C / --null -T "$tmp/rel"
+ strict_tar "${attrs[@]}" -df data.tar -C /
+ scan
+ makeplan "$(jq '[.selected[].name]' plan)"
+ jq -e 'all(.selected[];.state=="exited" or .state=="created") and all(.shared[];.writer!=true)' "$tmp/plan" >/dev/null
+ diff <(jq -S 'del(.selected[].layerBytes,.selected[].state)' plan) <(jq -S 'del(.selected[].layerBytes,.selected[].state)' "$tmp/plan")
+ sha256sum "${files[@]}" > SHA256SUMS
+ verify .
+ echo '备份已生成。请独立保存下方清单摘要，并验证中转副本及试恢复。'
+ sha256sum SHA256SUMS
+}
+files=(plan paths volumes.json networks.json root engine containers running snapshots images.tar data.tar)
+verify(){
+ (cd "$1"
+ for f in SHA256SUMS "${files[@]}"; do [[ -f $f && ! -L $f ]] || die "缺少或异常 $f"; done
+ diff <(printf '%s\n' "${files[@]}") <(cut -c67- SHA256SUMS)
+ sha256sum --strict -c SHA256SUMS
+ tar -tf data.tar >/dev/null
+ tar -tf images.tar >/dev/null
+ jq -e '.selected|length>0' plan >/dev/null)
+}
+post(){
+ curl --fail-with-body -sS --unix-socket /var/run/docker.sock -H 'Content-Type: application/json' --data-binary @- "http://localhost/v$api/$1"
+}
+restore(){
+ verify "$1"
+ cd "$1"
+ sha256sum SHA256SUMS
+ [[ $(cat root) == "$(docker info --format '{{.DockerRootDir}}')" ]] || die "Docker 根目录不同"
+ [[ $(cat engine) == "$(docker version --format '{{.Server.Version}} {{.Server.Arch}}')" ]] || die "需相同 Docker 版本及架构"
+ api=$(docker version --format '{{.Server.APIVersion}}')
+ docker ps -a --format '{{.Names}}' > "$tmp/existing"
+ docker volume ls -q > "$tmp/vols"
+ docker network ls --format '{{.Name}}' > "$tmp/nets"
+ jq -r '.selected[].name' plan > "$tmp/new"
+ jq -r '.[].Name' volumes.json > "$tmp/newvols"
+ jq -r '.[].Name' networks.json > "$tmp/newnets"
+ for pair in 'existing new' 'vols newvols' 'nets newnets'; do
+  read -r old new <<< "$pair"
+  if grep -Fxf "$tmp/$old" "$tmp/$new"; then die "同名资源冲突，拒绝覆盖"; fi
+ done
+ while IFS= read -r p; do
+  safe_path "$p"
+  [[ ! -e $p && ! -L $p ]] || die "目标已存在 $p"
+ done < paths
+ jq '.selected|map({name,image,state,mounts})' plan
+ confirm "仅恢复可信备份。确认已核对独立摘要、主机路径及依赖？"
+ docker image load -i images.tar
+ while read -r net; do
+  jq --arg n "$net" '.[]|select(.Name==$n)|{Name,Driver,Internal,Attachable,EnableIPv6,EnableIPv4,IPAM,Options,Labels}|with_entries(select(.value!=null))' networks.json | post networks/create
+ done < "$tmp/newnets"
+ while read -r v; do
+  jq --arg v "$v" '.[]|select(.Name==$v)|{Name,Driver,Labels}' volumes.json | post volumes/create | jq -e --arg v "$v" --slurpfile expected volumes.json '.Mountpoint==($expected[0][]|select(.Name==$v)|.Mountpoint)' >/dev/null
+ done < "$tmp/newvols"
+ strict_tar "${attrs[@]}" --same-owner --same-permissions --keep-old-files -xpf data.tar -C /
+ strict_tar "${attrs[@]}" -df data.tar -C /
+ while read -r id image; do
+  jq --arg id "$id" '.[]|select(.Id==$id)' containers > "$tmp/one"
+  name=$(jq -r '.Name[1:]' "$tmp/one")
+  jq -f "$base/create.jq" --arg image "$image" "$tmp/one" | post "containers/create?name=$name" | jq -e '.Id'
+  docker container inspect "$name" | jq -e --slurpfile old "$tmp/one" '
+   def mounts: [.Mounts[]?|{Type,Name,Source,Destination,RW}]|sort_by(.Destination);
+   (.[0]|mounts)==($old[0]|mounts) and (.[0].NetworkSettings.Networks|keys)==($old[0].NetworkSettings.Networks|keys)' >/dev/null || die "挂载或网络不一致 $name"
+ done < snapshots
+ while read -r name; do
+  policy=$(jq -r --arg n "$name" '.[]|select(.Name=="/"+$n)|.HostConfig.RestartPolicy|if .Name=="on-failure" and .MaximumRetryCount>0 then "on-failure:"+(.MaximumRetryCount|tostring) else (.Name//"no") end' containers)
+  docker update --restart="${policy:-no}" "$name"
+ done < "$tmp/new"
+ tac running | while read -r id; do jq -r --arg id "$id" '.selected[]|select(.id==$id)|.name' plan; done > "$tmp/start"
+ while read -r name; do docker start "$name"; done < "$tmp/start"
+ while read -r name; do
+  for ((i=0;i<60;i++)); do
+   state=$(docker container inspect "$name"|jq -r '.[0].State|if .Running then (.Health.Status//"running") else .Status end')
+   [[ $state == starting ]] || break
+   sleep 2
+  done
+  [[ $state == healthy || $state == running ]] || die "$name 状态异常 $state"
+ done < "$tmp/start"
+ echo "已恢复容器，请检查应用、数据库和外部依赖。中转副本保留。"
+}
+transfer(){
+ remote=$2; port=${3:-22}
+ [[ $remote =~ ^[a-zA-Z0-9_][A-Za-z0-9_.@-]*:/[a-zA-Z0-9_./-]+$ && $remote != *..* && $port =~ ^[0-9]+$ ]] || die "需要 user@host:/绝对目录 [端口]"
+ host=${remote%%:*}; path=${remote#*:}
+ opts=(-p "$port" -o StrictHostKeyChecking=yes)
+ args=(-rt --partial --checksum -e "ssh ${opts[*]}")
+ if [[ $cmd == push ]]; then
+  verify "$1"
+  digest=$(sha256sum "$1/SHA256SUMS"|cut -d' ' -f1)
+  ssh "${opts[@]}" "$host" "set -e; umask 077; if [ ! -e '$path' ]; then mkdir -p '$path'; echo $digest > '$path/.job'; fi; grep -qx $digest '$path/.job'"
+  (cd "$1"; rsync "${args[@]}" SHA256SUMS "${files[@]}" "$remote/")
+  ssh "${opts[@]}" "$host" "cd '$path' && echo '$digest  SHA256SUMS' | sha256sum -c - && sha256sum --strict -c SHA256SUMS"
+ else
+  if [[ ! -e $1 ]]; then
+   mkdir -p "$1"; echo "$remote" > "$1/.pull"
+  fi
+  [[ -f $1/.pull && $(cat "$1/.pull") == "$remote" ]] || die "请使用新目录或同一下载任务目录"
+  (cd "$1"; rsync "${args[@]}" "$remote/SHA256SUMS" .; for f in "${files[@]}"; do rsync "${args[@]}" "$remote/$f" .; done)
+  verify "$1"
+ fi
+}
+case $cmd in
+ scan) scan; if [[ ${2:-} == --json ]]; then cat "$tmp/list"; else show; fi;;
+ select) scan; pick "${2:?PLAN}";;
+ backup|restore)
+  ((EUID==0)) || die "请用 root 执行"
+  exec 9>/run/docker-migrate.lock; flock -n 9 || die "已有迁移任务"
+  if [[ $cmd == backup ]]; then backup "${2:?PLAN}" "${3:?DIR}"; else restore "${2:?DIR}"; fi;;
+ verify) verify "${2:?DIR}";;
+ push|pull) transfer "${2:?DIR}" "${3:?REMOTE}" "${4:-22}";;
+ *) usage; exit 2;;
+esac
