@@ -83,7 +83,15 @@ else
  tmp=$(mktemp -d)
  tmp=$(realpath "$tmp")
 fi
-trap 'rm -rf -- "$tmp"' EXIT
+cleanup(){
+ local rc=$?
+ if ((rc != 0)) && [[ $cmd == backup && -s $tmp/stopped ]]; then
+  echo "备份流程中断，请勿重装。核实依赖后可按以下顺序恢复本次已停止的容器：" >&2
+  tac "$tmp/stopped" | while read -r stopped; do printf 'docker start %q\n' "$stopped"; done >&2
+ fi
+ rm -rf -- "$tmp"
+}
+trap cleanup EXIT
 unset DOCKER_CONTEXT DOCKER_API_VERSION
 export DOCKER_HOST=unix:///var/run/docker.sock
 strict_tar(){
@@ -229,7 +237,10 @@ backup(){
  tac "$tmp/order" > running
  if [[ -s running ]]; then
   mapfile -t ids < running
-  for id in "${ids[@]}"; do docker stop -t 120 "$id"; done
+  for id in "${ids[@]}"; do
+   docker stop -t 120 "$id"
+   printf '%s\n' "$id" >> "$tmp/stopped"
+  done
   docker container inspect "${ids[@]}" | jq -e 'all(.[];.State.Status=="exited" and .State.OOMKilled!=true and (.State.ExitCode|IN(0,143)))' >/dev/null || die "容器退出异常，禁止重装"
  fi
  mkdir changes
@@ -256,7 +267,14 @@ backup(){
     # Inspect the object type without archiving the contents of an image directory.
     stat64=$(curl -fsSI --unix-socket /var/run/docker.sock -G --data-urlencode "path=$path" "http://localhost/v$api/containers/$id/archive" | awk 'tolower($1)=="x-docker-container-path-stat:"{print $2}' | tr -d '\r')
     mode=$(printf %s "$stat64" | base64 -d | jq -er '.mode')
-    (( (mode & 2147483648) == 0 )) || die "目录属性变更需人工处理 $path"
+    if ((mode & 2147483648)); then
+     case $path in
+      /run/postgresql|/var/run/postgresql)
+       echo "提示 ${id:0:12} 忽略 PostgreSQL 运行目录本身的属性变化 $path，保留文件和挂载检查" >&2
+       continue;;
+      *) die "容器 ${id:0:12} 目录属性变更需人工处理 $path";;
+     esac
+    fi
    fi
    idx=$((idx+1))
    printf '%s\n' "$path" >> "changes/$id/paths"

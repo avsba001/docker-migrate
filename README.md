@@ -60,3 +60,7 @@ bash docker-migrate.sh restore site.tar.zst
 ## 测试
 
 运行 bash tests/mock.sh 进行模拟回归。推送或手动触发 migration.yml 后，两台独立 Ubuntu Runner 使用真实 Docker。源端测试重启、再次打包和保持停止，Actions Artifact 只传递最后一个测试包。目标端验证包内没有镜像归档、在没有原镜像的环境按摘要拉取，核对独立摘要、拒绝截断包，再恢复并验证卷、绑定目录和可写层。测试不覆盖生产数据库或 Debian 13 实机。
+
+### PostgreSQL 运行目录
+
+对于已有 /run/postgresql 或 /var/run/postgresql 目录，仅忽略目录自身的属性变化。目录内文件、数据库数据卷和外部挂载仍照常处理。打包中断后请检查已停容器并按提示恢复原先运行的服务，重新打包前核实数据库状态和依赖。
