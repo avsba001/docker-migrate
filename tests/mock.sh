@@ -15,7 +15,7 @@ ln "data x/check" "data x/link"
 ln -s check "data x/symlink"
 jq -n --arg path "$t/data x" '
 ["1Panel-db","app","worker","zzz"]|map(. as $n|
-{Id:$n,Name:("/"+$n),State:{Status:(if $n=="worker" then "exited" else "running" end),Running:($n!="worker"),ExitCode:0},
+{Id:$n,Image:"sha256:abc",Name:("/"+$n),State:{Status:(if $n=="worker" then "exited" else "running" end),Running:($n!="worker"),ExitCode:0},
 Config:{Image:"img",Labels:(if ($n=="app" or $n=="worker") then {"com.docker.compose.project":"proj","com.docker.compose.service":$n} else {} end)},
 NetworkSettings:{Networks:{bridge:{}}},HostConfig:{NetworkMode:"bridge",RestartPolicy:{Name:"no"},Binds:[$path+":/data"]},
 Mounts:(if $n=="zzz" then [] else [{Type:"bind",Source:$path,Destination:"/data",RW:($n!="1Panel-db")}] end)})' > raw
@@ -32,8 +32,8 @@ case "$1" in
   [[ $1 != --size ]] || shift
   jq --args '[.[]|select(.Id as $id|$ARGS.positional|index($id))]' "$@" < "$t/raw";;
  stop) shift 3; for name; do jq --arg n "$name" 'map(if .Id==$n then .State.Status="exited"|.State.Running=false else . end)' "$t/raw" > "$t/b"; mv "$t/b" "$t/raw"; done;;
- commit) printf 'sha256:%064d\n' 1;;
- image) if [[ $2 == save ]]; then tar cf "$4" plan; fi;;
+ diff) :;;
+ image) [[ $2 == inspect ]] || exit 1; echo '[{"Id":"sha256:abc","RepoDigests":[]}]';;
  info) echo /var/lib/docker;;
  version) echo 28;;
  volume|network|update) :;;

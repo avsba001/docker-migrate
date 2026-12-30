@@ -146,17 +146,23 @@ backup(){
  echo "去重后挂载与编排文件大小（字节，不含镜像）"
  du -sb --files0-from=<(tr '\n' '\0' < "$tmp/paths") -c | tee "$tmp/usage"
  bytes=$(awk 'END{print $1}' "$tmp/usage")
- imagebytes=$(jq '[.[].SizeRootFs//0]|add//0' "$tmp/containers")
+ layerbytes=$(jq '[.[].SizeRw//0]|add//0' "$tmp/containers")
  free=$(df -B1 --output=avail "$tmp" | tail -1)
- need=$((2*(bytes+imagebytes)+16777216))
+ need=$((2*bytes+3*layerbytes+16777216))
  echo "预计临时空间需求 $need 字节，可用 $free 字节"
  ((free>=need)) || die "预计空间不足，换用更大的输出分区"
  docker info --format '{{.DockerRootDir}}' > "$tmp/root"
  docker version --format '{{.Server.Version}} {{.Server.Arch}}' > "$tmp/engine"
+ : > "$tmp/references"
+ while read -r id image; do
+  digest=$(docker image inspect "$image" | jq -er '.[0].RepoDigests[0] // "-"')
+  [[ $digest != - ]] || echo "注意 $id 无仓库摘要，目标必须预装 $image" >&2
+  echo "$id $image $digest" >> "$tmp/references"
+ done < <(jq -r '.[]|[.Id,.Image]|@tsv' "$tmp/containers")
  confirm "请确认外部写入已暂停、依赖和路径已审阅。将停止所选业务，打包后可选择重启。"
  checkplan "$1"
  mkdir -m700 -- "$dir"
- cp "$tmp"/{plan,paths,volumes.json,networks.json,root,engine,containers} "$dir/"
+ cp "$tmp"/{plan,paths,volumes.json,networks.json,root,engine,containers,references} "$dir/"
  cd "$dir"
  jq -rf "$base/order.jq" plan > "$tmp/order"
  tac "$tmp/order" > running
@@ -165,15 +171,38 @@ backup(){
   for id in "${ids[@]}"; do docker stop -t 120 "$id"; done
   docker container inspect "${ids[@]}" | jq -e 'all(.[];.State.Status=="exited" and .State.OOMKilled!=true and (.State.ExitCode|IN(0,143)))' >/dev/null || die "容器退出异常，禁止重装"
  fi
- : > snapshots
+ mkdir changes
+ api=$(docker version --format '{{.Server.APIVersion}}')
  while read -r id; do
   [[ $(docker container inspect -f '{{.State.Running}}' "$id") == false ]] || die "容器仍在运行"
-  image=$(docker commit "$id")
-  [[ $image =~ ^sha256:[0-9a-f]{64}$ ]] || die "快照失败"
-  echo "$id $image" >> snapshots
+  docker diff "$id" > "$tmp/diff"
+  mkdir "changes/$id"
+  : > "changes/$id/paths"
+  idx=0
+  # Capture added subtrees only once. Never copy a changed base directory recursively.
+  LC_ALL=C sort -k2 "$tmp/diff" > "$tmp/sorted-diff"
+  while IFS= read -r line; do
+   kind=${line:0:1}; path=${line:2}
+   [[ $path == /* && $path != / && $path != *'/../'* && $path != */.. && $path != *'/./'* && $path != *//* && $path != *:* && $path != *[[:cntrl:]]* ]] || die "无法安全处理变更 $line"
+   [[ $kind == A || $kind == C ]] || die "不支持删除记录或特殊变更 $line，请先将数据持久化到卷"
+   parent=${path%/*}
+   while [[ -n $parent ]]; do
+    if grep -Fqx "A $parent" "$tmp/diff"; then continue 2; fi
+    parent=${parent%/*}
+   done
+   if [[ $kind == C ]]; then
+    if awk -v p="$path/" 'index(substr($0,3),p)==1{found=1} END{exit !found}' "$tmp/diff"; then continue; fi
+    # Inspect the object type without archiving the contents of an image directory.
+    stat64=$(curl -fsSI --unix-socket /var/run/docker.sock -G --data-urlencode "path=$path" "http://localhost/v$api/containers/$id/archive" | awk 'tolower($1)=="x-docker-container-path-stat:"{print $2}' | tr -d '\r')
+    mode=$(printf %s "$stat64" | base64 -d | jq -er '.mode')
+    (( (mode & 2147483648) == 0 )) || die "目录属性变更需人工处理 $path"
+   fi
+   idx=$((idx+1))
+   printf '%s\n' "$path" >> "changes/$id/paths"
+   docker cp -a "$id:$path" "changes/$id/$idx"
+  done < "$tmp/sorted-diff"
  done < <(jq -r '.selected[].id' plan)
- mapfile -t images < <(cut -d' ' -f2 snapshots)
- docker image save -o images.tar "${images[@]}"
+ strict_tar "${attrs[@]}" -cpf changes.tar -C changes .
  sed 's,^/,,' paths | tr '\n' '\0' > "$tmp/rel"
  strict_tar "${attrs[@]}" --sparse -cpf data.tar -C / --null -T "$tmp/rel"
  strict_tar "${attrs[@]}" -df data.tar -C /
@@ -200,14 +229,14 @@ backup(){
   fi
  fi
 }
-files=(plan paths volumes.json networks.json root engine containers running snapshots images.tar data.tar)
+files=(plan paths volumes.json networks.json root engine containers running references changes.tar data.tar)
 verify(){
  (cd "$1"
  for f in SHA256SUMS "${files[@]}"; do [[ -f $f && ! -L $f ]] || die "缺少或异常 $f"; done
  diff <(printf '%s\n' "${files[@]}") <(cut -c67- SHA256SUMS)
  sha256sum --strict -c SHA256SUMS
  tar -tf data.tar >/dev/null
- tar -tf images.tar >/dev/null
+ tar -tf changes.tar >/dev/null
  jq -e '.selected|length>0' plan >/dev/null)
 }
 post(){
@@ -234,7 +263,15 @@ restore(){
  done < paths
  jq '.selected|map({name,image,state,mounts})' plan
  confirm "仅恢复可信备份。确认已核对独立摘要、主机路径及依赖？"
- docker image load -i images.tar
+ while read -r id image digest; do
+  if ! docker image inspect "$image" >/dev/null 2>&1; then
+   [[ $digest =~ ^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}$ ]] || die "请预装原镜像 $image"
+   docker pull "$digest"
+  fi
+  docker image inspect "$image" | jq -e --arg img "$image" '.[0].Id==$img' >/dev/null || die "镜像 ID 不一致"
+ done < references
+ mkdir "$tmp/changes"
+ strict_tar "${attrs[@]}" --same-owner -xpf changes.tar -C "$tmp/changes"
  while read -r net; do
   jq --arg n "$net" '.[]|select(.Name==$n)|{Name,Driver,Internal,Attachable,EnableIPv6,EnableIPv4,IPAM,Options,Labels}|with_entries(select(.value!=null))' networks.json | post networks/create
  done < "$tmp/newnets"
@@ -243,14 +280,19 @@ restore(){
  done < "$tmp/newvols"
  strict_tar "${attrs[@]}" --same-owner --same-permissions --keep-old-files -xpf data.tar -C /
  strict_tar "${attrs[@]}" -df data.tar -C /
- while read -r id image; do
+ while read -r id image digest; do
   jq --arg id "$id" '.[]|select(.Id==$id)' containers > "$tmp/one"
   name=$(jq -r '.Name[1:]' "$tmp/one")
   jq -f "$base/create.jq" --arg image "$image" "$tmp/one" | post "containers/create?name=$name" | jq -e '.Id'
   docker container inspect "$name" | jq -e --slurpfile old "$tmp/one" '
    def mounts: [.Mounts[]?|{Type,Name,Source,Destination,RW}]|sort_by(.Destination);
    (.[0]|mounts)==($old[0]|mounts) and (.[0].NetworkSettings.Networks|keys)==($old[0].NetworkSettings.Networks|keys)' >/dev/null || die "挂载或网络不一致 $name"
- done < snapshots
+  idx=0
+  while IFS= read -r path; do
+   idx=$((idx+1))
+   docker cp -a "$tmp/changes/$id/$idx" "$name:$path"
+  done < "$tmp/changes/$id/paths"
+ done < references
  while read -r name; do
   policy=$(jq -r --arg n "$name" '.[]|select(.Name=="/"+$n)|.HostConfig.RestartPolicy|if .Name=="on-failure" and .MaximumRetryCount>0 then "on-failure:"+(.MaximumRetryCount|tostring) else (.Name//"no") end' containers)
   docker update --restart="${policy:-no}" "$name"
@@ -288,6 +330,7 @@ unpack(){
  diff <(printf '%s\n' SHA256SUMS "${files[@]}") "$tmp/members" || die "备份包结构错误"
  zstd -qdc "$package" | strict_tar --no-same-owner --no-same-permissions -xkf - -C "$tmp/unpacked" SHA256SUMS "${files[@]}"
  verify "$tmp/unpacked"
+ cat "$tmp/unpacked/references"
  jq '.selected|map({name,image,state,mounts})' "$tmp/unpacked/plan"
 }
 case $cmd in

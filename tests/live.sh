@@ -14,7 +14,7 @@ case ${1:-} in
   docker run -d --name dm-example --label com.docker.compose.project=dmtest \
     -v dm-test-vol:/vol -v /opt/dm-test-bind:/external busybox:1.37 \
     sh -c 'trap "exit 0" TERM; while true; do sleep 1; done'
-  docker exec dm-example sh -c 'echo vol >/vol/check; echo layer >/check'
+  docker exec dm-example sh -c 'echo vol >/vol/check; echo layer >/check; echo modified >/etc/passwd.test'
   $d scan --json | tee /root/dm-scan.json | jq --argjson names '["dm-example"]' -f plan.jq >/root/dm-test-plan.json
   jq -e 'any(.[];.name=="1Panel-dm-ignore" and .default==false) and any(.[];.name=="dm-example" and .default)' /root/dm-scan.json
   jq -e '[.selected[].name]==["dm-example"]' /root/dm-test-plan.json
@@ -26,13 +26,20 @@ case ${1:-} in
   [[ $(docker inspect -f '{{.State.Running}}' 1Panel-dm-ignore) == true ]]
   ;;
  target)
+  tar --zstd -tf /root/dm-test.tar.zst > /root/archive-list
+  if grep -Eq 'images.tar|snapshots' /root/archive-list; then exit 1; fi
+  tar --zstd -xOf /root/dm-test.tar.zst references > /root/references
+  read -r id image digest < /root/references
+  [[ $digest == *@sha256:* ]]
+  if docker image inspect "$image" >/dev/null 2>&1; then exit 1; fi
   head -c 1024 /root/dm-test.tar.zst >/root/truncated.tar.zst
   if $d restore /root/truncated.tar.zst <<<YES; then exit 1; fi
   [[ ! -e /opt/dm-test-bind ]]
   if docker volume inspect dm-test-vol >/dev/null 2>&1; then exit 1; fi
   $d preview /root/dm-test.tar.zst
   $d restore /root/dm-test.tar.zst <<<YES
-  docker exec dm-example sh -ec 'test "$(cat /vol/after-restart)" = final; test "$(cat /vol/check)" = vol; test "$(cat /check)" = layer; test "$(cat /external/marker)" = bind'
+  [[ $(docker inspect -f '{{.Image}}' dm-example) == "$image" ]]
+  docker exec dm-example sh -ec 'test "$(cat /etc/passwd.test)" = modified; test "$(cat /vol/after-restart)" = final; test "$(cat /vol/check)" = vol; test "$(cat /check)" = layer; test "$(cat /external/marker)" = bind'
   ;;
  *) exit 2;;
 esac
