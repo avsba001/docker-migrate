@@ -20,7 +20,7 @@ users:
       - $(cat ci_key.pub)
 CLOUD
 cleanup(){
- if [[ -s vm.pid ]]; then sudo kill "$(cat vm.pid)" || :; fi
+ if [[ -s vm.pid ]]; then sudo kill "$(sudo cat vm.pid)" || :; fi
 }
 trap cleanup EXIT
 guest(){
@@ -39,17 +39,17 @@ guest(){
  sudo qemu-system-x86_64 -enable-kvm -cpu host -m 3072 -smp 2 -daemonize -pidfile vm.pid \
   -display none -serial "file:boot-$release.log" -no-reboot \
   -drive "file=$image,format=qcow2,if=virtio" -drive "file=seed-$release.img,format=raw,if=virtio" \
-  -netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=net0
+  -netdev user,id=net0,hostfwd=tcp:127.0.0.1:22$release-:22 -device virtio-net-pci,netdev=net0
  local opts=(-i ci_key -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=known-$release")
  local host=tester@127.0.0.1
- local remote=(ssh "${opts[@]}" -p 2222 "$host")
+ local remote=(ssh "${opts[@]}" -p "22$release" "$host")
  for i in {1..50}; do
   if "${remote[@]}" true 2>/dev/null; then break; fi
   sleep 3
  done
  "${remote[@]}" sudo cloud-init status --wait || { sudo tail -60 "boot-$release.log"; exit 1; }
  curl -fsSL --retry 3 "https://download.docker.com/linux/static/stable/x86_64/docker-$engine.tgz" -o docker.tgz
- scp "${opts[@]}" -P 2222 docker.tgz docker-migrate.sh live.sh "$host:"
+ scp "${opts[@]}" -P "22$release" docker.tgz docker-migrate.sh live.sh "$host:"
  "${remote[@]}" sudo bash -s -- "$release" "$engine" <<'SETUP'
 set -euo pipefail
 . /etc/os-release
@@ -68,7 +68,7 @@ docker version || { journalctl -u dm-docker; exit 1; }
 SETUP
  if [[ $role == target ]]; then
   sha256sum -c digest
-  scp "${opts[@]}" -P 2222 dm-test.tar.zst "$host:"
+  scp "${opts[@]}" -P "22$release" dm-test.tar.zst "$host:"
   "${remote[@]}" sudo install -m 600 dm-test.tar.zst /root/dm-test.tar.zst
   "${remote[@]}" sha256sum -c - < digest
  fi
