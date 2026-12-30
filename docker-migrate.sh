@@ -356,6 +356,12 @@ restore(){
  done < "$tmp/newnets"
  while read -r v; do
   jq --arg v "$v" '.[]|select(.Name==$v)|{Name,Driver,Labels}' volumes.json | post volumes/create | jq -e --arg v "$v" --slurpfile expected volumes.json '.Mountpoint==($expected[0][]|select(.Name==$v)|.Mountpoint)' >/dev/null
+  # Docker precreates _data. tar -k preserves its default permissions.
+  # Remove only this newly created, verified empty directory so tar can restore its metadata.
+  mountpoint=$(jq -er --arg v "$v" '.[]|select(.Name==$v)|.Mountpoint' volumes.json)
+  [[ $mountpoint == "$(cat root)/volumes/$v/_data" ]] || die "非标准卷目录 $mountpoint"
+  grep -Fxq -- "$mountpoint" paths || die "缺少卷目录 $mountpoint"
+  rmdir -- "$mountpoint" || die "新建卷目录非空或正在使用 $mountpoint"
  done < "$tmp/newvols"
  strict_tar "${attrs[@]}" --same-owner --same-permissions --keep-old-files -xpf data.tar -C /
  strict_tar "${attrs[@]}" -df data.tar -C /
