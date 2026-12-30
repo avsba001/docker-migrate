@@ -1,4 +1,4 @@
-name: Docker migration and SSH
+name: Offline Docker migration
 on: [push, workflow_dispatch]
 permissions:
   contents: read
@@ -12,14 +12,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -y zstd jq
       - run: bash tests/mock.sh
-      - name: Cold backup and SSH push
+      - name: Pack and test restart choices
         id: backup
         run: bash tests/ci.sh source
       - uses: actions/upload-artifact@v6
         with:
-          name: test-relay
-          path: relay.tar
+          name: offline-backup
+          path: dm-test.tar.zst
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
           overwrite: true
@@ -31,10 +33,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -y zstd jq
       - uses: actions/download-artifact@v7
         with:
-          name: test-relay
-      - name: SSH pull and clean Docker restore
+          name: offline-backup
+      - name: Reject damaged archive and restore on fresh Docker
         env:
           EXPECTED: ${{ needs.source.outputs.digest }}
         run: bash tests/ci.sh target

@@ -59,22 +59,24 @@ cmp choice reset
 jq -e '(.selected|length)==2 and (.shared|length)==2' choice
 jq '.[0].Mounts[0].RW=true' original >raw
 $d scan --json | jq --argjson names '["app"]' -f plan.jq > blocked
-if $d backup blocked fail <<<YES; then exit 1; fi
+if $d backup blocked fail.tar.zst <<<YES; then exit 1; fi
 ! grep '^stop' log || exit 1
 cp original raw
-$d backup choice "$t/archive" <<<YES
+$d backup choice "$t/archive.tar.zst" <<<YES
 grep -x 'stop -t 120 app' log
-[[ $(wc -l <archive/paths) == 1 ]]
+[[ $(tar --zstd -xOf archive.tar.zst paths | wc -l) == 1 ]]
+$d preview <<<1 >/dev/null
+if $d backup choice archive.tar.zst <<<YES; then exit 1; fi
 touch target
-if $d restore archive <<<YES; then exit 1; fi
+if $d restore archive.tar.zst <<<YES; then exit 1; fi
 mv 'data x' old
-$d restore archive <<<YES
+$d restore archive.tar.zst <<<YES
 diff -r old 'data x'
 [[ 'data x/link' -ef 'data x/check' && -L 'data x/symlink' ]]
 grep -x 'start app' log
 if grep -E '^(start|stop|update|commit).*1Panel|^start worker' log; then exit 1; fi
-echo damaged >>archive/data.tar
-if $d verify archive; then exit 1; fi
+truncate -s 32 archive.tar.zst
+if $d verify archive.tar.zst; then exit 1; fi
 echo '{"Config":{},"Mounts":[{"Type":"volume","Destination":"/x","Name":"vol","RW":true}],"HostConfig":{"Binds":null}}' |
  jq -f create.jq --arg image id | jq -e '.HostConfig.Binds==["vol:/x:rw,nocopy"]'
 echo '{"selected":[{"id":"a","state":"running","name":"a","deps":["b"]},{"id":"b","name":"b","state":"running","deps":[]}]}' | jq -rf order.jq > order

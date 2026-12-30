@@ -18,12 +18,21 @@ case ${1:-} in
   $d scan --json | tee /root/dm-scan.json | jq --argjson names '["dm-example"]' -f plan.jq >/root/dm-test-plan.json
   jq -e 'any(.[];.name=="1Panel-dm-ignore" and .default==false) and any(.[];.name=="dm-example" and .default)' /root/dm-scan.json
   jq -e '[.selected[].name]==["dm-example"]' /root/dm-test-plan.json
-  $d backup /root/dm-test-plan.json /root/dm-test
+  $d backup /root/dm-test-plan.json /root/test.tar.zst <<<$'YES\n1'
+  [[ $(docker inspect -f '{{.State.Running}}' dm-example) == true ]]
+  docker exec dm-example sh -c 'echo final >/vol/after-restart'
+  $d backup /root/dm-test-plan.json /root/dm-test.tar.zst <<<$'YES\n'
+  [[ $(docker inspect -f '{{.State.Running}}' dm-example) == false ]]
   [[ $(docker inspect -f '{{.State.Running}}' 1Panel-dm-ignore) == true ]]
   ;;
  target)
-  $d restore /root/dm-test
-  docker exec dm-example sh -ec 'test "$(cat /vol/check)" = vol; test "$(cat /check)" = layer; test "$(cat /external/marker)" = bind'
+  head -c 1024 /root/dm-test.tar.zst >/root/truncated.tar.zst
+  if $d restore /root/truncated.tar.zst <<<YES; then exit 1; fi
+  [[ ! -e /opt/dm-test-bind ]]
+  if docker volume inspect dm-test-vol >/dev/null 2>&1; then exit 1; fi
+  $d preview /root/dm-test.tar.zst
+  $d restore /root/dm-test.tar.zst <<<YES
+  docker exec dm-example sh -ec 'test "$(cat /vol/after-restart)" = final; test "$(cat /vol/check)" = vol; test "$(cat /check)" = layer; test "$(cat /external/marker)" = bind'
   ;;
  *) exit 2;;
 esac

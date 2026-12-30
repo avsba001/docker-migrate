@@ -3,13 +3,25 @@ set -Eeuo pipefail
 umask 077
 base=$(cd "$(dirname "$0")" && pwd)
 die(){ echo "错误 $*" >&2; exit 1; }
-usage(){ echo "docker-migrate.sh scan [--json] | select PLAN | backup PLAN DIR | verify DIR | restore DIR | push DIR user@host:/path [port] | pull DIR user@host:/path [port] | deps"; }
+usage(){ echo "docker-migrate.sh scan [--json] | select PLAN | backup [PLAN [OUT.tar.zst]] | preview [FILE] | verify [FILE] | restore [FILE] | deps"; }
 cmd=${1:-help}
 case $cmd in
  help|-h|--help) usage; exit;;
- deps) apt-get update; exec apt-get install -y jq curl rsync openssh-client tar coreutils util-linux;;
+ deps) apt-get update; exec apt-get install -y jq curl zstd tar coreutils util-linux;;
 esac
-tmp=$(mktemp -d)
+case $cmd in
+ backup|restore|preview|verify)
+  command -v zstd >/dev/null || die "请先运行 deps 安装 zstd";;
+esac
+if [[ $cmd == backup ]]; then
+ output=${3:-docker-backup-$(date +%Y%m%d-%H%M%S).tar.zst}
+ [[ $output == *.tar.zst && ! -e $output && ! -L $output ]] || die "指定未使用的 .tar.zst 文件名"
+ output=$(realpath -m -- "$output")
+ tmp=$(mktemp -d "$(dirname "$output")/.dm.XXXXXXXX")
+else
+ tmp=$(mktemp -d)
+ tmp=$(realpath "$tmp")
+fi
 trap 'rm -rf -- "$tmp"' EXIT
 unset DOCKER_CONTEXT DOCKER_API_VERSION
 export DOCKER_HOST=unix:///var/run/docker.sock
@@ -132,10 +144,16 @@ backup(){
   [[ $rootdir/ != "$p/"* && /var/lib/containerd/ != "$p/"* ]] || die "不能打包整个 Docker 存储"
  done < "$tmp/paths"
  echo "去重后挂载与编排文件大小（字节，不含镜像）"
- du -sb --files0-from=<(tr '\n' '\0' < "$tmp/paths") -c
+ du -sb --files0-from=<(tr '\n' '\0' < "$tmp/paths") -c | tee "$tmp/usage"
+ bytes=$(awk 'END{print $1}' "$tmp/usage")
+ imagebytes=$(jq '[.[].SizeRootFs//0]|add//0' "$tmp/containers")
+ free=$(df -B1 --output=avail "$tmp" | tail -1)
+ need=$((2*(bytes+imagebytes)+16777216))
+ echo "预计临时空间需求 $need 字节，可用 $free 字节"
+ ((free>=need)) || die "预计空间不足，换用更大的输出分区"
  docker info --format '{{.DockerRootDir}}' > "$tmp/root"
  docker version --format '{{.Server.Version}} {{.Server.Arch}}' > "$tmp/engine"
- confirm "请确认外部写入已暂停、依赖和路径已审阅。将停止所选业务并保持停机。"
+ confirm "请确认外部写入已暂停、依赖和路径已审阅。将停止所选业务，打包后可选择重启。"
  checkplan "$1"
  mkdir -m700 -- "$dir"
  cp "$tmp"/{plan,paths,volumes.json,networks.json,root,engine,containers} "$dir/"
@@ -165,8 +183,22 @@ backup(){
  diff <(jq -S 'del(.selected[].layerBytes,.selected[].state)' plan) <(jq -S 'del(.selected[].layerBytes,.selected[].state)' "$tmp/plan")
  sha256sum "${files[@]}" > SHA256SUMS
  verify .
- echo '备份已生成。请独立保存下方清单摘要，并验证中转副本及试恢复。'
- sha256sum SHA256SUMS
+ strict_tar -cf - SHA256SUMS "${files[@]}" | zstd -q --check -T2 -o "$tmp/package"
+ zstd -qt "$tmp/package"
+ ln -T "$tmp/package" "$output"
+ echo "打包完成。请在包外独立保存以下 SHA-256"
+ sha256sum "$output"
+ if [[ -s running ]]; then
+  echo "1 重新启动原本运行的所选容器（测试）"
+  echo "2 保持停机（正式迁移，默认）"
+  read -rp "请选择 [2] " answer || answer=2
+  if [[ $answer == 1 ]]; then
+   echo "源端将重新运行，正式迁移前必须重新停写打包。"
+   while read -r id; do docker start "$id"; done < "$tmp/order"
+  else
+   echo "所选容器保持停止。"
+  fi
+ fi
 }
 files=(plan paths volumes.json networks.json root engine containers running snapshots images.tar data.tar)
 verify(){
@@ -182,9 +214,7 @@ post(){
  curl --fail-with-body -sS --unix-socket /var/run/docker.sock -H 'Content-Type: application/json' --data-binary @- "http://localhost/v$api/$1"
 }
 restore(){
- verify "$1"
  cd "$1"
- sha256sum SHA256SUMS
  [[ $(cat root) == "$(docker info --format '{{.DockerRootDir}}')" ]] || die "Docker 根目录不同"
  [[ $(cat engine) == "$(docker version --format '{{.Server.Version}} {{.Server.Arch}}')" ]] || die "需相同 Docker 版本及架构"
  api=$(docker version --format '{{.Server.APIVersion}}')
@@ -235,28 +265,30 @@ restore(){
   done
   [[ $state == healthy || $state == running ]] || die "$name 状态异常 $state"
  done < "$tmp/start"
- echo "已恢复容器，请检查应用、数据库和外部依赖。中转副本保留。"
+ echo "已恢复容器，请检查应用、数据库和外部依赖。请保留原始备份包。"
 }
-transfer(){
- remote=$2; port=${3:-22}
- [[ $remote =~ ^[a-zA-Z0-9_][A-Za-z0-9_.@-]*:/[a-zA-Z0-9_./-]+$ && $remote != *..* && $port =~ ^[0-9]+$ ]] || die "需要 user@host:/绝对目录 [端口]"
- host=${remote%%:*}; path=${remote#*:}
- opts=(-p "$port" -o StrictHostKeyChecking=yes)
- args=(-rt --partial --checksum -e "ssh ${opts[*]}")
- if [[ $cmd == push ]]; then
-  verify "$1"
-  digest=$(sha256sum "$1/SHA256SUMS"|cut -d' ' -f1)
-  ssh "${opts[@]}" "$host" "set -e; umask 077; if [ ! -e '$path' ]; then mkdir -p '$path'; echo $digest > '$path/.job'; fi; grep -qx $digest '$path/.job'"
-  (cd "$1"; rsync "${args[@]}" SHA256SUMS "${files[@]}" "$remote/")
-  ssh "${opts[@]}" "$host" "cd '$path' && echo '$digest  SHA256SUMS' | sha256sum -c - && sha256sum --strict -c SHA256SUMS"
- else
-  if [[ ! -e $1 ]]; then
-   mkdir -p "$1"; echo "$remote" > "$1/.pull"
-  fi
-  [[ -f $1/.pull && $(cat "$1/.pull") == "$remote" ]] || die "请使用新目录或同一下载任务目录"
-  (cd "$1"; rsync "${args[@]}" "$remote/SHA256SUMS" .; for f in "${files[@]}"; do rsync "${args[@]}" "$remote/$f" .; done)
-  verify "$1"
+unpack(){
+ local package=${1:-} index
+ if [[ -z $package ]]; then
+  shopt -s nullglob
+  local packages=(./*.tar.zst)
+  ((${#packages[@]})) || die "当前目录没有 .tar.zst 文件"
+  for index in "${!packages[@]}"; do printf '%d) %q\n' "$((index+1))" "${packages[index]}"; done
+  read -rp "选择备份包编号 " index
+  [[ $index =~ ^[1-9][0-9]{0,5}$ ]] && ((index<=${#packages[@]})) || die "无效编号"
+  package=${packages[index-1]}
  fi
+ [[ -f $package ]] || die "备份包不存在"
+ package=$(realpath -- "$package")
+ sha256sum "$package"
+ mkdir "$tmp/unpacked"
+ # Only accept the ordered, flat set of regular files generated by backup.
+ zstd -qdc "$package" | strict_tar -tvf - --numeric-owner --quoting-style=escape > "$tmp/listing"
+ awk 'substr($1,1,1)!="-" || NF!=6 {exit 1} {print $NF}' "$tmp/listing" > "$tmp/members" || die "包内含非法成员"
+ diff <(printf '%s\n' SHA256SUMS "${files[@]}") "$tmp/members" || die "备份包结构错误"
+ zstd -qdc "$package" | strict_tar --no-same-owner --no-same-permissions -xkf - -C "$tmp/unpacked" SHA256SUMS "${files[@]}"
+ verify "$tmp/unpacked"
+ jq '.selected|map({name,image,state,mounts})' "$tmp/unpacked/plan"
 }
 case $cmd in
  scan) scan; if [[ ${2:-} == --json ]]; then cat "$tmp/list"; else show; fi;;
@@ -264,8 +296,14 @@ case $cmd in
  backup|restore)
   ((EUID==0)) || die "请用 root 执行"
   exec 9>/run/docker-migrate.lock; flock -n 9 || die "已有迁移任务"
-  if [[ $cmd == backup ]]; then backup "${2:?PLAN}" "${3:?DIR}"; else restore "${2:?DIR}"; fi;;
- verify) verify "${2:?DIR}";;
- push|pull) transfer "${2:?DIR}" "${3:?REMOTE}" "${4:-22}";;
+  if [[ $cmd == backup ]]; then
+   planfile=${2:-}
+   if [[ -z $planfile ]]; then scan; planfile=$tmp/choice; pick "$planfile"; fi
+   backup "$planfile" "$tmp/stage"
+  else
+   unpack "${2:-}"
+   restore "$tmp/unpacked"
+  fi;;
+ verify|preview) unpack "${2:-}";;
  *) usage; exit 2;;
 esac
